@@ -1,7 +1,9 @@
 const schema = require('@colyseus/schema');
 const { Room, ServerError } = require('colyseus');
 
-const { Schema, MapSchema } = schema;
+const { Schema, MapSchema, ArraySchema } = schema;
+
+const TASK_TYPES = ['quiz', 'checkin', 'fetch', 'puzzle', 'npc'];
 
 class Player extends Schema {
     constructor() {
@@ -27,18 +29,46 @@ schema.defineTypes(Player, {
     anim: 'string'
 });
 
+class Task extends Schema {
+    constructor() {
+        super();
+        this.id = '';
+        this.type = 'none';
+        this.title = '';
+        this.description = '';
+        this.target = '';
+        this.status = 'none';
+        this.options = new ArraySchema();
+    }
+}
+schema.defineTypes(Task, {
+    id: 'string',
+    type: 'string',
+    title: 'string',
+    description: 'string',
+    target: 'string',
+    status: 'string',
+    options: { array: 'string' }
+});
+
 class WorldState extends Schema {
     constructor() {
         super();
         this.players = new MapSchema();
         this.unlocked = new MapSchema();
         this.phase = 'lobby';
+        this.task = new Task();
+        this.completed = 0;
+        this.total = 0;
     }
 }
 schema.defineTypes(WorldState, {
     players: { map: Player },
     unlocked: { map: 'boolean' },
-    phase: 'string'
+    phase: 'string',
+    task: Task,
+    completed: 'number',
+    total: 'number'
 });
 
 class WorldRoom extends Room {
@@ -46,6 +76,9 @@ class WorldRoom extends Room {
         super();
         this.maxClients = 20;
         this.teacherSessionId = null;
+        this.taskAnswer = '';
+        this.completedSet = new Set();
+        this.taskSeq = 0;
     }
 
     onCreate(options) {
@@ -67,8 +100,10 @@ class WorldRoom extends Room {
         this.onMessage('unlock', (client, msg) => {
             const p = this.state.players.get(client.sessionId);
             if (!p || p.role !== 'teacher' || !msg || typeof msg.portal !== 'string') return;
-            this.state.unlocked.set(msg.portal.slice(0, 40), true);
+            const portal = msg.portal.slice(0, 40);
+            this.state.unlocked.set(portal, true);
             this.broadcast('toast', { text: '老师解锁了新的场所' });
+            this.broadcast('world:unlock', { portal });
         });
 
         this.onMessage('gather', (client) => {
@@ -78,7 +113,93 @@ class WorldRoom extends Room {
             this.broadcast('gather', { x: p.x, y: p.y, z: p.z, by: p.name });
         });
 
+        this.onMessage('task:publish', (client, msg) => {
+            const p = this.state.players.get(client.sessionId);
+            if (!p || p.role !== 'teacher' || !msg) return;
+            const type = TASK_TYPES.includes(msg.type) ? msg.type : '';
+            if (!type) return;
+            const title = String(msg.title || '').slice(0, 40).trim();
+            if (!title) return;
+            const description = String(msg.description || '').slice(0, 200);
+            const target = String(msg.target || '').slice(0, 40);
+            const options = Array.isArray(msg.options) ? msg.options.slice(0, 4).map((o) => String(o).slice(0, 40)) : [];
+            this.taskSeq += 1;
+            this.taskAnswer = String(msg.answer === undefined ? '' : msg.answer);
+            this.completedSet = new Set();
+            const t = this.state.task;
+            t.id = 'task_' + this.taskSeq;
+            t.type = type;
+            t.title = title;
+            t.description = description;
+            t.target = target;
+            t.status = 'active';
+            t.options.clear();
+            options.forEach((o) => t.options.push(o));
+            this.state.phase = 'task';
+            this.state.completed = 0;
+            this.state.total = this.countStudents();
+            this.broadcast('task:new', { id: t.id, type, title, description, target });
+            this.broadcast('task:progress', { completed: 0, total: this.state.total });
+            this.broadcast('toast', { text: '老师发布了任务：' + title });
+            console.log('TASK_PUBLISH ' + type + ' ' + title);
+        });
+
+        this.onMessage('task:answer', (client, msg) => {
+            const p = this.state.players.get(client.sessionId);
+            const t = this.state.task;
+            if (!p || !msg || t.type !== 'quiz' || t.status !== 'active') return;
+            const correct = String(msg.answer) === this.taskAnswer;
+            client.send('task:result', { correct });
+            if (correct) this.markCompleted(client.sessionId);
+        });
+
+        this.onMessage('task:complete', (client, msg) => {
+            const p = this.state.players.get(client.sessionId);
+            const t = this.state.task;
+            if (!p || t.status !== 'active') return;
+            const target = msg && typeof msg.target === 'string' ? msg.target : '';
+            if (t.target && target && target !== t.target) return;
+            this.markCompleted(client.sessionId);
+        });
+
+        this.onMessage('task:clear', (client) => {
+            const p = this.state.players.get(client.sessionId);
+            if (!p || p.role !== 'teacher') return;
+            const t = this.state.task;
+            t.id = '';
+            t.type = 'none';
+            t.title = '';
+            t.description = '';
+            t.target = '';
+            t.status = 'none';
+            t.options.clear();
+            this.state.phase = 'free';
+            this.state.completed = 0;
+            this.state.total = 0;
+            this.completedSet = new Set();
+            this.broadcast('task:cleared', {});
+        });
+
         console.log('ROOM_CREATED ' + this.roomId);
+    }
+
+    countStudents() {
+        let n = 0;
+        this.state.players.forEach((p) => {
+            if (p.role === 'student') n += 1;
+        });
+        return n;
+    }
+
+    markCompleted(sessionId) {
+        if (this.completedSet.has(sessionId)) return;
+        this.completedSet.add(sessionId);
+        this.state.completed = this.completedSet.size;
+        this.broadcast('task:progress', { completed: this.state.completed, total: this.state.total });
+        if (this.state.total > 0 && this.completedSet.size >= this.state.total) {
+            this.state.task.status = 'done';
+            this.broadcast('task:done', { title: this.state.task.title });
+        }
     }
 
     onAuth(client, options) {
@@ -98,13 +219,17 @@ class WorldRoom extends Room {
         p.role = options.role;
         p.avatarId = options.avatarId;
         this.state.players.set(client.sessionId, p);
+        this.state.total = this.countStudents();
         console.log('JOIN ' + client.sessionId + ' ' + options.name + ' ' + options.role + ' room=' + this.roomId + ' count=' + this.state.players.size);
         this.broadcast('notice', { text: options.name + ' 加入了万象境' });
     }
 
     onLeave(client) {
         if (this.teacherSessionId === client.sessionId) this.teacherSessionId = null;
+        this.completedSet.delete(client.sessionId);
         this.state.players.delete(client.sessionId);
+        this.state.total = this.countStudents();
+        this.state.completed = this.completedSet.size;
         console.log('LEAVE ' + client.sessionId + ' count=' + this.state.players.size);
     }
 }
