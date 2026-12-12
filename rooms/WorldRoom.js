@@ -1,9 +1,48 @@
 const schema = require('@colyseus/schema');
 const { Room, ServerError } = require('colyseus');
+const { pinyin } = require('pinyin-pro');
 
 const { Schema, MapSchema, ArraySchema } = schema;
 
-const TASK_TYPES = ['quiz', 'checkin', 'fetch', 'puzzle', 'npc'];
+const TASK_TYPES = ['quiz', 'checkin', 'fetch', 'puzzle', 'npc', 'read', 'stroke'];
+
+function levDistance(a, b) {
+    const m = a.length;
+    const n = b.length;
+    if (m === 0) return n;
+    if (n === 0) return m;
+    const dp = new Array(n + 1);
+    for (let j = 0; j <= n; j++) dp[j] = j;
+    for (let i = 1; i <= m; i++) {
+        let prev = dp[0];
+        dp[0] = i;
+        for (let j = 1; j <= n; j++) {
+            const tmp = dp[j];
+            dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+            prev = tmp;
+        }
+    }
+    return dp[n];
+}
+
+function scoreReading(target, heard) {
+    const clean = (s) => (s || '').replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '');
+    const t = clean(target);
+    const h = clean(heard);
+    if (!t || !h) return { score: 0, targetPinyin: '', heardPinyin: '' };
+    const ta = pinyin(t, { toneType: 'symbol', type: 'array' });
+    const ha = pinyin(h, { toneType: 'symbol', type: 'array' });
+    const pDist = levDistance(ta, ha);
+    const pMax = Math.max(ta.length, ha.length);
+    const psim = pMax > 0 ? Math.max(0, 1 - pDist / pMax) : 0;
+    const tch = Array.from(t);
+    const hch = Array.from(h);
+    const cDist = levDistance(tch, hch);
+    const cMax = Math.max(tch.length, hch.length);
+    const csim = cMax > 0 ? Math.max(0, 1 - cDist / cMax) : 0;
+    const score = Math.round((psim * 0.7 + csim * 0.3) * 100);
+    return { score, targetPinyin: ta.join(' '), heardPinyin: ha.join(' ') };
+}
 
 class Player extends Schema {
     constructor() {
@@ -37,6 +76,7 @@ class Task extends Schema {
         this.title = '';
         this.description = '';
         this.target = '';
+        this.prompt = '';
         this.status = 'none';
         this.options = new ArraySchema();
     }
@@ -47,6 +87,7 @@ schema.defineTypes(Task, {
     title: 'string',
     description: 'string',
     target: 'string',
+    prompt: 'string',
     status: 'string',
     options: { array: 'string' }
 });
@@ -122,9 +163,13 @@ class WorldRoom extends Room {
             if (!title) return;
             const description = String(msg.description || '').slice(0, 200);
             const target = String(msg.target || '').slice(0, 40);
+            const prompt = String(msg.prompt || '').slice(0, 40);
             const options = Array.isArray(msg.options) ? msg.options.slice(0, 4).map((o) => String(o).slice(0, 40)) : [];
+            let answer = String(msg.answer === undefined ? '' : msg.answer);
+            if ((type === 'read' || type === 'stroke') && !prompt) return;
+            if (type === 'read' || type === 'stroke') answer = prompt;
             this.taskSeq += 1;
-            this.taskAnswer = String(msg.answer === undefined ? '' : msg.answer);
+            this.taskAnswer = answer;
             this.completedSet = new Set();
             const t = this.state.task;
             t.id = 'task_' + this.taskSeq;
@@ -132,13 +177,14 @@ class WorldRoom extends Room {
             t.title = title;
             t.description = description;
             t.target = target;
+            t.prompt = prompt;
             t.status = 'active';
             t.options.clear();
             options.forEach((o) => t.options.push(o));
             this.state.phase = 'task';
             this.state.completed = 0;
             this.state.total = this.countStudents();
-            this.broadcast('task:new', { id: t.id, type, title, description, target });
+            this.broadcast('task:new', { id: t.id, type, title, description, target, prompt });
             this.broadcast('task:progress', { completed: 0, total: this.state.total });
             this.broadcast('toast', { text: '老师发布了任务：' + title });
             console.log('TASK_PUBLISH ' + type + ' ' + title);
@@ -147,10 +193,30 @@ class WorldRoom extends Room {
         this.onMessage('task:answer', (client, msg) => {
             const p = this.state.players.get(client.sessionId);
             const t = this.state.task;
-            if (!p || !msg || t.type !== 'quiz' || t.status !== 'active') return;
-            const correct = String(msg.answer) === this.taskAnswer;
-            client.send('task:result', { correct });
-            if (correct) this.markCompleted(client.sessionId);
+            if (!p || !msg || t.status !== 'active') return;
+            if (t.type === 'quiz') {
+                const correct = String(msg.answer) === this.taskAnswer;
+                client.send('task:result', { correct });
+                if (correct) this.markCompleted(client.sessionId);
+                return;
+            }
+            if (t.type === 'read') {
+                const result = scoreReading(this.taskAnswer, String(msg.answer || ''));
+                const pass = result.score >= 75;
+                client.send('task:read:result', {
+                    score: result.score,
+                    pass,
+                    targetPinyin: result.targetPinyin,
+                    heardPinyin: result.heardPinyin
+                });
+                if (pass) this.markCompleted(client.sessionId);
+                return;
+            }
+            if (t.type === 'stroke') {
+                client.send('task:stroke:result', { pass: true });
+                this.markCompleted(client.sessionId);
+                return;
+            }
         });
 
         this.onMessage('task:complete', (client, msg) => {
@@ -171,6 +237,7 @@ class WorldRoom extends Room {
             t.title = '';
             t.description = '';
             t.target = '';
+            t.prompt = '';
             t.status = 'none';
             t.options.clear();
             this.state.phase = 'free';
