@@ -14,5 +14,8 @@
     "colyseus": "0.15.57",
     "colyseus.js": "0.15.26",
     "express": "4.19.2"
+  },
+  "engines": {
+    "node": "20.x"
   }
 }
