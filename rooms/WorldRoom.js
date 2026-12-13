@@ -228,6 +228,12 @@ class WorldRoom extends Room {
             this.markCompleted(client.sessionId);
         });
 
+        this.onMessage('game', (client, msg) => {
+            if (!msg || typeof msg !== 'object') return;
+            msg.from = client.sessionId;
+            this.broadcast('game', msg);
+        });
+
         this.onMessage('task:clear', (client) => {
             const p = this.state.players.get(client.sessionId);
             if (!p || p.role !== 'teacher') return;
